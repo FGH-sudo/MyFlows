@@ -57,6 +57,37 @@ def save_state(path, arrays):
         np.savez(handle, **arrays)
 
 
+def _socket_json_bytes(values):
+    # Allow space for separators, tensor names and the protocol envelope.
+    return values * _JSON_BYTES_PER_VALUE * 5 // 4 + (1 << 20)
+
+
+def max_socket_resnet_width(arch, *, stem="cifar", head_cells=1):
+    """Largest BasicBlock width that fits a two-output road model in a Socket JSON step."""
+    from ..layers.resnet import BASIC_RESNETS
+
+    blocks = BASIC_RESNETS[arch].stage_blocks
+    stem_kernel = 7 if stem == "imagenet" else 3
+
+    def state_values(width):
+        # Each convolution contributes a bias and four BatchNorm vectors.
+        total = (3 * stem_kernel**2 + 5) * width
+        previous = width
+        for stage, block_count in enumerate(blocks):
+            channels = width * 2**stage
+            total += 9 * previous * channels + 9 * (2 * block_count - 1) * channels**2
+            total += 10 * block_count * channels
+            if stage:
+                total += previous * channels + 5 * channels  # shortcut projection
+            previous = channels
+        return total + previous * head_cells * 2 + 2 + 1  # head weights, bias and LOSS
+
+    width = 0
+    while _socket_json_bytes(state_values(width + 1)) <= DEFAULT_MAX_FRAME:
+        width += 1
+    return width
+
+
 def _max_message_bytes(transport, arrays):
     """Message size limit for this run's tensors.
 
@@ -67,7 +98,7 @@ def _max_message_bytes(transport, arrays):
     values = sum(int(np.asarray(v).size) for v in arrays.values())
     # Requests and replies carry every tensor once; leave room for names and headers.
     if transport == "socket_json":
-        needed = int(values * _JSON_BYTES_PER_VALUE * 1.25) + (1 << 20)
+        needed = _socket_json_bytes(values)
         if needed > DEFAULT_MAX_FRAME:
             raise ValueError(f"Socket JSON needs about {needed / 2**20:.0f} MB per message for {values} values, "
                              f"over its {DEFAULT_MAX_FRAME // 2**20} MB frame limit; use gRPC or a smaller model")

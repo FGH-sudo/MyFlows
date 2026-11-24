@@ -5,16 +5,42 @@ from ..core.node import GradientOp
 from .fused import batchnorm2d_backward, batchnorm2d_forward
 
 
-def _split_f64(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """将 float64 精确拆为高低两段 float32 传过 collective，再累加回 float64（保留约 48 bit 尾数精度）。"""
-    f64 = np.asarray(arr, dtype=np.float64)
-    hi = f64.astype(np.float32)
-    lo = (f64 - hi.astype(np.float64)).astype(np.float32)
-    return hi, lo
+def _sum_f64(allreduce, tag, **values):
+    """Sum FP64 statistics using integer digits that a FP32 sum can carry exactly."""
+    values = {name: np.asarray(value, dtype=np.float64) for name, value in values.items()}
+    # Binary64 spans powers -1074..1023. Agree on occupied radix-256 positions
+    # before sending just the digits in use, including the 53-bit significands.
+    first_bin = -1074 // 8
+    last_bin = 1023 // 8
+    occupied = np.zeros(last_bin - first_bin + 1, dtype=np.float32)
+    for value in values.values():
+        _, exponents = np.frexp(value)
+        occupied[(exponents - 1) // 8 - first_bin] = 1
+    common = allreduce(f"{tag}:exponents", {"occupied": occupied})
+    leading = np.flatnonzero(common["occupied"]) + first_bin
+    bins = sorted({i for top in leading for i in range(max(first_bin, top - 7), top + 1)}, reverse=True)
 
-
-def _merge_f64(hi, lo) -> np.ndarray:
-    return np.asarray(hi, dtype=np.float64) + np.asarray(lo, dtype=np.float64)
+    # Each signed digit has magnitude <= 255, so its sum stays exact in FP32
+    # for up to 65,793 ranks, even when the original per-rank sums nearly cancel.
+    digits = {}
+    with np.errstate(under="ignore", invalid="ignore"):
+        for name, value in values.items():
+            residual = value.copy()
+            parts = np.empty((len(bins), *value.shape), dtype=np.float32)
+            for row, exponent in enumerate(bins):
+                shift = 8 * exponent
+                digit = np.trunc(np.ldexp(residual, -shift))
+                parts[row] = digit
+                residual -= np.ldexp(digit, shift)
+            digits[name] = parts
+        sums = allreduce(tag, digits)
+        totals = {}
+        for name, value in values.items():
+            total = np.zeros_like(value)
+            for exponent, digit in zip(bins, sums[name]):
+                total += np.ldexp(np.asarray(digit, dtype=np.float64), 8 * exponent)
+            totals[name] = total
+        return totals
 
 
 class BatchNorm2d_Op(GradientOp):
@@ -74,7 +100,7 @@ class BatchNorm2d_Op(GradientOp):
 
 
 class SyncBatchNorm2d_Op(BatchNorm2d_Op):
-    """跨进程同步批归一化算子（FP64 split collective 前向统计 + 精确反向 dx 归约）。
+    """跨进程同步批归一化算子（以 FP32 集合通信归约 FP64 前向统计量与反向梯度）。
 
     继承自 :class:`BatchNorm2d_Op`：推理态可被图优化折叠进 Conv，训练态通过 ``type(bn) is BatchNorm2d_Op``
     守卫跳过 BN+ReLU 融合，保证前反向集合通信完整执行。
@@ -124,21 +150,17 @@ class SyncBatchNorm2d_Op(BatchNorm2d_Op):
         self._training_used = True
         local_count = float(N * H * W)
         s1_local = asnumpy(x_val.sum(axis=(0, 2, 3), dtype=xp.float64))
-        hi, lo = _split_f64(s1_local)
-        reduced = self.allreduce_fn(
-            f"{self.sync_tag}:fwd_mean",
-            {"hi": hi, "lo": lo, "count": np.array([local_count], dtype=np.float32)},
-        )
-        global_count = float(np.asarray(reduced["count"], dtype=np.float64).reshape(-1)[0])
+        reduced = _sum_f64(self.allreduce_fn, f"{self.sync_tag}:fwd_mean",
+                           total=s1_local, count=np.array([local_count]))
+        global_count = float(reduced["count"][0])
         if global_count <= 0:
             raise ValueError(f"SyncBatchNorm2d global sample count must be positive, got {global_count}")
-        mean = _merge_f64(reduced["hi"], reduced["lo"]) / global_count
+        mean = reduced["total"] / global_count
 
         mean_dev = xp.asarray(mean, dtype=xp.float64).reshape(1, C, 1, 1)
         sq_local = asnumpy(((x_val.astype(xp.float64) - mean_dev) ** 2).sum(axis=(0, 2, 3)))
-        sq_hi, sq_lo = _split_f64(sq_local)
-        reduced_v = self.allreduce_fn(f"{self.sync_tag}:fwd_var", {"hi": sq_hi, "lo": sq_lo})
-        var = np.maximum(_merge_f64(reduced_v["hi"], reduced_v["lo"]) / global_count, 0.0)
+        reduced_v = _sum_f64(self.allreduce_fn, f"{self.sync_tag}:fwd_var", squared=sq_local)
+        var = np.maximum(reduced_v["squared"] / global_count, 0.0)
         inv_std = 1.0 / np.sqrt(var + self.eps)
 
         var_stat = var * (global_count / (global_count - 1.0)) if (self.unbiased_running_var and global_count > 1.0) else var
@@ -187,17 +209,13 @@ class SyncBatchNorm2d_Op(BatchNorm2d_Op):
             beta_node.accumulate_grad(dbeta_local.astype(beta_node.value.dtype, copy=False))
         if x_node.requires_grad:
             scale = float(N) if self.sample_weighted else 1.0
-            g1_hi, g1_lo = _split_f64(asnumpy(dbeta_local) * scale)
-            g2_hi, g2_lo = _split_f64(asnumpy(dgamma_local) * scale)
-            reduced_g = self.allreduce_fn(
-                f"{self.sync_tag}:bwd",
-                {"g1_hi": g1_hi, "g1_lo": g1_lo, "g2_hi": g2_hi, "g2_lo": g2_lo},
+            reduced_g = _sum_f64(
+                self.allreduce_fn, f"{self.sync_tag}:bwd",
+                dbeta=asnumpy(dbeta_local) * scale, dgamma=asnumpy(dgamma_local) * scale,
             )
-            g1_global = _merge_f64(reduced_g["g1_hi"], reduced_g["g1_lo"])
-            g2_global = _merge_f64(reduced_g["g2_hi"], reduced_g["g2_lo"])
             denom = scale * float(self._global_count)
-            term1 = xp.asarray(g1_global / denom, dtype=xp.float64).reshape(1, C, 1, 1)
-            term2 = xp.asarray(g2_global / denom, dtype=xp.float64).reshape(1, C, 1, 1)
+            term1 = xp.asarray(reduced_g["dbeta"] / denom, dtype=xp.float64).reshape(1, C, 1, 1)
+            term2 = xp.asarray(reduced_g["dgamma"] / denom, dtype=xp.float64).reshape(1, C, 1, 1)
             gamma64 = gamma_node.value.astype(xp.float64).reshape(1, C, 1, 1)
             dx = (gamma64 * inv64) * (dy64 - term1 - x_hat * term2)
             x_node.accumulate_grad(dx.astype(x_val.dtype, copy=False))

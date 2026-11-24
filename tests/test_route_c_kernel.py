@@ -133,6 +133,46 @@ class ModuleParameterBufferTest(unittest.TestCase):
         set_device("cpu")
         set_default_dtype(np.float32)
 
+    def test_legacy_resnet_state_dict_preserves_every_parameter(self):
+        model = Module()
+        model.backbone = ResNet18(in_channels=3, output_dim=2, stem="cifar", base_width=4)
+        for index, param in enumerate(model.backbone.params):
+            param.value.fill(index + 1)
+        state = model.state_dict()
+        names = dict(model.named_parameters())
+        self.assertEqual(len(names), len(model.backbone.params))
+        self.assertIn("backbone.fc_W", names)
+        for param in model.backbone.params:
+            param.value.fill(0)
+        model.load_state_dict(state)
+        for index, param in enumerate(model.backbone.params):
+            np.testing.assert_array_equal(param.value, index + 1)
+
+        model.backbone.params[-1].name = "running_mean"
+        model.backbone.running_mean = np.ones(1, dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "duplicate state_dict key"):
+            model.state_dict()
+        with self.assertRaisesRegex(ValueError, "duplicate state_dict key"):
+            model.load_state_dict(state, strict=False)
+
+    def test_checkpoint_respects_registered_running_buffer_persistence(self):
+        model = Module()
+        model.register_buffer("running_mean", np.array([1.5], dtype=np.float32))
+        model.register_buffer("running_var", np.array([0.25], dtype=np.float32), persistent=False)
+        mean = model.running_mean.data
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stats"
+            save_checkpoint(model, filepath=path)
+            with np.load(path.with_suffix(".npz"), allow_pickle=False) as arrays:
+                self.assertEqual(len(arrays.files), 1)
+                np.testing.assert_array_equal(arrays[arrays.files[0]], [1.5])
+            model.running_mean.data.fill(9)
+            model.running_var.data.fill(7)
+            load_checkpoint(model, filepath=path)
+        self.assertIs(model.running_mean.data, mean)
+        np.testing.assert_array_equal(mean, [1.5])
+        np.testing.assert_array_equal(model.running_var.data, [7])
+
     def test_auto_registration_cycles_eval_state_dict_and_checkpoint_roundtrip(self):
         root = _RootModule()
 

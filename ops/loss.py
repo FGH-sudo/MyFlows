@@ -184,6 +184,9 @@ class WeightedControlLoss(GradientOp):
         self.angle_weight = angle_weight
         self.throttle_weight = throttle_weight
         self.turn_weight = turn_weight
+        # A distributed training loop can replace the local sum with this shard's
+        # share of the global denominator before backpropagating through SyncBN.
+        self.normalize_weight_sum = None
 
     def forward(self, y_pred_val, y_true_val):
         if y_pred_val.ndim < 1 or y_pred_val.shape[-1] != 2:
@@ -205,6 +208,8 @@ class WeightedControlLoss(GradientOp):
         w1 = xp.full_like(w0, self.throttle_weight, dtype=diff.dtype)
         weights = xp.stack([w0, w1], axis=-1)
         w_sum = xp.sum(weights, dtype=np.float64)
+        if self.normalize_weight_sum is not None:
+            w_sum = xp.asarray(self.normalize_weight_sum(w_sum), dtype=np.float64)
         self._weights = weights
         self._w_sum = w_sum
         self.value = (xp.sum(weights * elem, dtype=np.float64) / w_sum).astype(diff.dtype)

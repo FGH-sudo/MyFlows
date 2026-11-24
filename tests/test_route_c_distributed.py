@@ -214,6 +214,31 @@ class SyncBatchNorm2dTest(unittest.TestCase):
         set_device("cpu")
         set_default_dtype(np.float32)
 
+    def test_fp32_collective_keeps_cross_rank_mean_and_backward_residual(self):
+        x = np.array([10000000, 10000001], dtype=np.float32)
+        dy = np.array([10000000, 10000001], dtype=np.float32)
+        collective = _ThreadBarrierAllreduce(2)
+
+        def run(rank):
+            layer = SyncBatchNorm2d(1, dtype=np.float32, momentum=1,
+                                    allreduce_fn=collective.for_rank(rank))
+            input_node = Variable(x[rank:rank + 1].reshape(1, 1, 1, 1))
+            node = layer(input_node)
+            node.forward(*(parent.value for parent in node.parents))
+            node.grad = dy[rank:rank + 1].reshape(1, 1, 1, 1)
+            node.backward()
+            return node.value.item(), input_node.grad.item(), layer.running_var.item()
+
+        with ThreadPoolExecutor(2) as executor:
+            output, gradient, variance = np.array(list(executor.map(run, range(2)))).T
+        x64, dy64 = x.astype(np.float64), dy.astype(np.float64)
+        inv = 1 / np.sqrt(x64.var() + 1e-5)
+        expected = (x64 - x64.mean()) * inv
+        dx = inv * (dy64 - dy64.mean() - expected * (dy64 * expected).mean())
+        np.testing.assert_allclose(output, expected, rtol=1e-6)
+        np.testing.assert_allclose(gradient, dx, atol=1e-8)
+        np.testing.assert_array_equal(variance, [0.25, 0.25])
+
     def _run_reference_step(self, x_np, y_np, init_w, *, unbiased_running_var: bool):
         conv = Conv2D(3, 4, kernel_size=3, padding=1, name="conv")
         bn = BatchNorm2d(4, momentum=0.1, eps=1e-5, name="bn", unbiased_running_var=unbiased_running_var)

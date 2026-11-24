@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from ..core.device import asnumpy, xp
+from ..core.module import Buffer
 
 
 _CHECKPOINT_VERSION = 1
@@ -63,19 +64,15 @@ def resolve_checkpoint_paths(filepath):
 
 
 def _iter_layer_buffers(layer):
-    seen = set()
-    for attr in ("running_mean", "running_var"):
-        value = getattr(layer, attr, None)
-        if value is not None and hasattr(value, "shape"):
-            seen.add(attr)
-            yield attr, value
-    for name, buf in getattr(layer, "_buffers", {}).items():
-        if buf is None or not getattr(buf, "persistent", True) or name in seen:
-            continue
-        arr = getattr(buf, "data", buf)
-        if arr is not None and hasattr(arr, "shape"):
-            seen.add(name)
-            yield name, arr
+    registered = getattr(layer, "_buffers", {})
+    for name in dict.fromkeys(("running_mean", "running_var", *registered)):
+        value = getattr(layer, name, None)
+        if isinstance(value, Buffer):
+            if not value.persistent:
+                continue
+            value = value.data
+        if hasattr(value, "shape"):
+            yield name, value
 
 
 def named_state(layers):
@@ -359,7 +356,7 @@ def load_checkpoint(layers, optimizer=None, filepath="checkpoint"):
             stage(saved["key"], live["shape"], var.value.dtype)
         for saved, live in zip(saved_buffers, live_buffers):
             current = getattr(live_layer_list[live["layer_index"]], live["name"])
-            if hasattr(current, "data") and not hasattr(current, "__array__"):
+            if isinstance(current, Buffer):
                 current = current.data
             stage(saved["key"], current.shape, current.dtype)
         if optimizer is not None:
@@ -383,7 +380,7 @@ def load_checkpoint(layers, optimizer=None, filepath="checkpoint"):
         var.value = arrays[key]
     for saved, live in zip(saved_buffers, live_buffers):
         current = getattr(live_layer_list[live["layer_index"]], live["name"])
-        if hasattr(current, "data") and not hasattr(current, "__array__"):
+        if isinstance(current, Buffer):
             current = current.data
         current[...] = xp.asarray(arrays[saved["key"]], dtype=current.dtype)
     _restore_optimizer(optimizer, opt_meta, arrays, saved_key_to_var)

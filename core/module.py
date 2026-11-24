@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Iterator
 
 import numpy as np
@@ -142,12 +143,23 @@ class Module:
         setattr(self, name, module)
 
     def _named_legacy_params(self, layer, prefix: str, seen: set[int]) -> Iterator[tuple[str, Variable]]:
-        for idx, p in enumerate(getattr(layer, "params", [])):
+        params = list(dict.fromkeys(layer.params))
+        names = [getattr(param, "name", None) or f"param_{idx}" for idx, param in enumerate(params)]
+        remaining = Counter(names)
+        reserved = set(names)
+        for idx, (p, name) in enumerate(zip(params, names)):
+            remaining[name] -= 1
+            # The old state_dict kept the last occurrence of a repeated name.
+            # Preserve that key, and give earlier parameters stable distinct keys.
+            if remaining[name]:
+                name = f"{idx}.{name}"
+                while name in reserved:
+                    name = f"{idx}.{name}"
+                reserved.add(name)
             if id(p) in seen:
                 continue
             seen.add(id(p))
-            pname = getattr(p, "name", None) or f"param_{idx}"
-            yield f"{prefix}{pname}", p
+            yield f"{prefix}{name}", p
 
     def _named_legacy_buffers(self, layer, prefix: str, seen: set[int]) -> Iterator[tuple[str, object]]:
         stack = [layer]
@@ -311,11 +323,22 @@ class Module:
     def sub_layers(self) -> list[object]:
         return [m for m in self._modules.values() if m is not None]
 
+    def _state_members(self):
+        params, buffers = {}, {}
+        for members, entries in ((params, self.named_parameters()),
+                                 (buffers, self.named_buffers(persistent_only=True))):
+            for name, value in entries:
+                if name in params or name in buffers:
+                    raise ValueError(f"duplicate state_dict key: {name}")
+                members[name] = value
+        return params, buffers
+
     def state_dict(self) -> dict[str, np.ndarray]:
         out: dict[str, np.ndarray] = {}
-        for name, param in self.named_parameters(recurse=True):
+        params, buffers = self._state_members()
+        for name, param in params.items():
             out[name] = np.array(asnumpy(param.value), copy=True)
-        for name, buf in self.named_buffers(recurse=True, persistent_only=True):
+        for name, buf in buffers.items():
             arr = buf.data if isinstance(buf, Buffer) else buf
             out[name] = np.array(asnumpy(arr), copy=True)
         return out
@@ -323,8 +346,7 @@ class Module:
     def load_state_dict(self, state: dict[str, np.ndarray], strict: bool = True) -> dict[str, list[str]]:
         if not isinstance(state, dict):
             raise TypeError("state_dict 必须是 dict")
-        param_map = dict(self.named_parameters(recurse=True))
-        buf_map = dict(self.named_buffers(recurse=True, persistent_only=True))
+        param_map, buf_map = self._state_members()
         expected = set(param_map) | set(buf_map)
         provided = set(state)
         missing = sorted(expected - provided)

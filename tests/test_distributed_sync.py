@@ -68,6 +68,31 @@ def _reference(global_batch):
 
 
 class SyncRunTests(unittest.TestCase):
+    def test_socket_width_limits_match_real_resnet_states(self):
+        from MyFlows.core.device import asnumpy, get_device_string, set_device
+        from MyFlows.distributed.constants import DEFAULT_MAX_FRAME
+        from MyFlows.distributed.sync import LOSS, _max_message_bytes, max_socket_resnet_width
+        from MyFlows.layers.resnet import BASIC_RESNETS
+        from MyFlows.utils.checkpoint import named_state
+
+        self.addCleanup(set_device, get_device_string())
+        set_device("cpu")
+        for arch, model_class in BASIC_RESNETS.items():
+            for stem in ("cifar", "imagenet"):
+                limit = max_socket_resnet_width(arch, stem=stem)
+                for width in (limit, limit + 1):
+                    with self.subTest(arch=arch, stem=stem, width=width):
+                        model = model_class(stem=stem, base_width=width, output_dim=2)
+                        params, buffers = named_state(model)
+                        arrays = {k: asnumpy(p.value) for k, p in params.items()}
+                        arrays.update({k: getattr(layer, attr) for k, (layer, attr) in buffers.items()})
+                        arrays[LOSS] = np.zeros(1, np.float32)
+                        if width == limit:
+                            self.assertEqual(_max_message_bytes("socket_json", arrays), DEFAULT_MAX_FRAME)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "frame limit"):
+                                _max_message_bytes("socket_json", arrays)
+
     def _run(self, mode, transport, shard_sizes, stop_after=None):
         with tempfile.TemporaryDirectory() as tmp:
             initial = Path(tmp) / "initial.npz"
