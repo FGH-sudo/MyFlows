@@ -97,10 +97,11 @@ class TrainingDashboard:
             self.tb.log_scalar_dict("data/classes", label_stats_classification(labels, int(num_classes)), step)
             self.tb.log_histogram("data/class_histogram", labels, step)
             return
-        self.tb.log_scalar_dict("data", label_stats_regression(labels), step)
+        longitudinal = "target_speed_mph" if task == "steering_speed" else "throttle"
+        self.tb.log_scalar_dict("data", label_stats_regression(labels, longitudinal=longitudinal), step)
         self.tb.log_histogram("data/angle_histogram", labels[:, 0], step)
         if labels.shape[1] > 1:
-            self.tb.log_histogram("data/throttle_histogram", labels[:, 1], step)
+            self.tb.log_histogram(f"data/{longitudinal}_histogram", labels[:, 1], step)
 
     def log_augmentation(self, step: int, original: np.ndarray, augmented: np.ndarray, *, batch_size: int) -> None:
         if self.active and self.image_interval > 0 and step % self.image_interval == 0 and int(batch_size) >= 1:
@@ -180,7 +181,8 @@ class TrainingDashboard:
                 raise ValueError("num_classes is required for classification batch stats")
             self.tb.log_scalar_dict("data/batch_classes", label_stats_classification(labels, int(num_classes)), step)
         else:
-            self.tb.log_scalar_dict("data/batch", label_stats_regression(labels), step)
+            longitudinal = "target_speed_mph" if task == "steering_speed" else "throttle"
+            self.tb.log_scalar_dict("data/batch", label_stats_regression(labels, longitudinal=longitudinal), step)
 
     def log_activations(self, step: int, feature_nodes: Mapping[str, object], *, preferred_last: str | None = None) -> None:
         if not self.active or self.activation_interval <= 0 or step % self.activation_interval != 0:

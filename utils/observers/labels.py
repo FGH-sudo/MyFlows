@@ -6,17 +6,17 @@ from __future__ import annotations
 import numpy as np
 
 
-def label_stats_regression(y_batch: np.ndarray) -> dict[str, float]:
+def label_stats_regression(y_batch: np.ndarray, *, longitudinal: str = "throttle") -> dict[str, float]:
     y = np.asarray(y_batch, dtype=np.float64)
     angle = y[:, 0]
-    throttle = y[:, 1] if y.shape[1] > 1 else np.zeros_like(angle)
+    second = y[:, 1] if y.shape[1] > 1 else np.zeros_like(angle)
     return {
         "angle_mean": float(np.mean(angle)),
         "angle_std": float(np.std(angle)),
         "angle_min": float(np.min(angle)),
         "angle_max": float(np.max(angle)),
-        "throttle_mean": float(np.mean(throttle)),
-        "throttle_std": float(np.std(throttle)),
+        f"{longitudinal}_mean": float(np.mean(second)),
+        f"{longitudinal}_std": float(np.std(second)),
     }
 
 
